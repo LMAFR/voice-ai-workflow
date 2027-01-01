@@ -346,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "error": "body must be JSON or form-encoded with phrase + secret"})
 
         given = str(payload.get("secret", ""))
-        if not self.secret or not hmac.compare_digest(given, self.secret):
+        if not self.secret or not hmac.compare_digest(given.encode(), self.secret.encode()):
             return self._send(401, {"ok": False, "error": "bad or missing secret"})
 
         status, body = handle_issue(payload, self.cfg)

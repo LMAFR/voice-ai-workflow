@@ -3,18 +3,24 @@
 VPS backend: watch configured GitHub repos for newly-opened issues and hand them
 to a running Claude Code tmux session to produce a PR.
 
+Only issues opened by a TRUSTED author are dispatched: the account that owns the
+token, plus any login in `allowed_authors`. Anyone can open an issue in a public
+repo, and its text ends up in front of an agent that runs without permission
+prompts, so issues from anybody else wait until a trusted author comments `/retry`.
+
 Flow per new open issue (not already labeled `claude-wip`/`claude-done`):
-  1. Verify the VPS token can READ and WRITE (push) the repo.
-  2. If yes  -> ensure a local clone exists, label the issue `claude-wip`, and
+  1. Check that a trusted author opened it.
+  2. Verify the VPS token can READ and WRITE (push) the repo.
+  3. If yes  -> ensure a local clone exists, label the issue `claude-wip`, and
                 send a one-line prompt to the Claude Code tmux session asking it
                 to create a worktree+branch and open a PR that closes the issue.
-  3. If no   -> email the alert address a link to the issue with instructions:
+  4. If no   -> email the alert address a link to the issue with instructions:
                 grant the token access, then comment `/retry` on the issue.
                 The issue is recorded as `awaiting_access`.
 
-Resume: any `awaiting_access` issue that receives a NEW `/retry` comment from the
-repo owner is re-checked; if access is now granted it is dispatched. This also
-lets you nudge an in-progress task ("continue ...") by commenting `/retry`.
+Resume: a NEW `/retry` comment from a trusted author re-checks an
+`awaiting_access` issue, approves an issue opened by somebody else, or asks Claude
+to continue a task that was already dispatched.
 
 Usage:
     python issue_poller.py --check        # one-shot access check for all repos
@@ -110,7 +116,7 @@ def list_open_issues(repo: str, token: str | None = None) -> list[dict]:
     # exclude PRs (gh issue list already excludes them)
     return gh_json([
         "issue", "list", "--repo", repo, "--state", "open",
-        "--json", "number,title,url,labels,updatedAt", "--limit", "50",
+        "--json", "number,title,url,labels,updatedAt,author", "--limit", "50",
     ], token=token) or []
 
 
@@ -178,7 +184,7 @@ def tmux_session_exists(session: str) -> bool:
 
 
 def dispatch_to_claude(session: str, repo: str, number: int, url: str, clone_dir: Path,
-                       token_file: Path | None = None):
+                       token_file: Path | None = None, resume: bool = False):
     # Optional per-repo skill/agent instructions: vps_backend/skills/<owner__name>.md
     skill = HERE / "skills" / f"{repo_slug(repo)}.md"
     skill_clause = (
@@ -196,11 +202,18 @@ def dispatch_to_claude(session: str, repo: str, number: int, url: str, clone_dir
         f"Never print, echo, or paste the token itself. "
         if token_file else ""
     )
+    resume_clause = (
+        f"You may have worked on this issue before: if the branch issue-{number}, its "
+        f"worktree or its pull request already exist, continue from them instead of "
+        f"creating new ones. "
+        if resume else ""
+    )
     prompt = (
         f"Please resolve GitHub issue {url} (repo {repo}). "
         f"{token_clause}"
         f"First read it: `gh issue view {number} --repo {repo}`. "
         f"{skill_clause}"
+        f"{resume_clause}"
         f"A clone of the repo is at {clone_dir}. "
         f"From there create a NEW git worktree and branch named issue-{number} off the "
         f"default branch, implement a solution, commit, push the branch, and open a pull "
@@ -288,10 +301,27 @@ def set_issue_state(state: dict, repo: str, number: int, **kw):
 
 
 # ----------------------------------------------------------------------- core
-def try_dispatch(entry: dict, issue: dict, cfg: dict, state: dict) -> str:
+def trusted_authors(entry: dict, cfg: dict) -> set[str]:
+    """Lower-cased logins whose issues and /retry comments may drive Claude: the
+    account behind the repo's token, the default account (it files the voice issues)
+    and `allowed_authors` from the config. Empty if none can be resolved, and then
+    nothing is dispatched."""
+    logins = {login_for(entry.get("token")), login_for(None),
+              *cfg.get("allowed_authors", []), *entry.get("allowed_authors", [])}
+    return {login.lower() for login in logins if login}
+
+
+def issue_author(issue: dict) -> str:
+    return ((issue.get("author") or {}).get("login") or "").lower()
+
+
+def try_dispatch(entry: dict, issue: dict, cfg: dict, state: dict, resume: bool = False) -> str:
     repo, token = entry["repo"], entry.get("token")
-    owner_login = login_for(token)
     number, url = issue["number"], issue["url"]
+    # Remember the /retry comments seen so far, so that only a newer one counts.
+    last_retry = last_retry_id(repo, number, trusted_authors(entry, cfg), token)
+    if last_retry is not None:
+        set_issue_state(state, repo, number, last_retry_comment=last_retry, updated_at=issue.get("updatedAt"))
     acc = repo_access(repo, token)
     if not acc["read"] or not acc["write"]:
         reason = acc["error"] or (
@@ -299,7 +329,7 @@ def try_dispatch(entry: dict, issue: dict, cfg: dict, state: dict) -> str:
         )
         log(f"  no access to {repo} ({reason}) -> emailing alert")
         send_alert(repo, number, url, reason)
-        set_issue_state(state, repo, number, status="awaiting_access", last_retry_comment=last_retry_id(repo, number, owner_login, token))
+        set_issue_state(state, repo, number, status="awaiting_access")
         return "awaiting_access"
     workdir = Path(cfg["workdir"]).expanduser()
     try:
@@ -310,7 +340,7 @@ def try_dispatch(entry: dict, issue: dict, cfg: dict, state: dict) -> str:
         set_issue_state(state, repo, number, status="awaiting_access")
         return "awaiting_access"
     token_file = write_token_file(workdir, repo, token) if token else None
-    ok = dispatch_to_claude(cfg["tmux_session"], repo, number, url, clone_dir, token_file)
+    ok = dispatch_to_claude(cfg["tmux_session"], repo, number, url, clone_dir, token_file, resume)
     if ok:
         add_label(repo, number, WIP_LABEL, token)
         set_issue_state(state, repo, number, status="dispatched")
@@ -320,22 +350,26 @@ def try_dispatch(entry: dict, issue: dict, cfg: dict, state: dict) -> str:
     return "pending_session"
 
 
-def last_retry_id(repo: str, number: int, owner_login: str, token: str | None = None) -> int:
-    """Highest comment id from the owner that contains /retry (0 if none)."""
+def last_retry_id(repo: str, number: int, trusted: set[str], token: str | None = None) -> int | None:
+    """Highest comment id from a trusted author that contains /retry: 0 if there is
+    none, None if the comments could not be read."""
     try:
         comments = list_comments(repo, number, token)
     except RuntimeError:
-        return 0
+        return None
     ids = [c["id"] for c in comments
            if "/retry" in (c.get("body") or "").lower()
-           and (not owner_login or c.get("login") == owner_login)]
+           and (c.get("login") or "").lower() in trusted]
     return max(ids) if ids else 0
 
 
 def poll_once(cfg: dict, state: dict):
     for entry in cfg["repos"]:
         repo, token = entry["repo"], entry.get("token")
-        owner_login = login_for(token)
+        trusted = trusted_authors(entry, cfg)
+        if not trusted:
+            log(f"! no trusted author for {repo} (is gh logged in?) — skipping it")
+            continue
         try:
             issues = list_open_issues(repo, token)
         except RuntimeError as e:
@@ -349,17 +383,34 @@ def poll_once(cfg: dict, state: dict):
             st = issue_state(state, repo, number)
             status = st.get("status")
 
-            if status == "awaiting_access":
-                newest = last_retry_id(repo, number, owner_login, token)
-                if newest and newest != st.get("last_retry_comment", 0):
-                    log(f"{repo}#{number}: new /retry detected -> re-checking access")
-                    try_dispatch(entry, issue, cfg, state)
+            if (status in (None, "pending_session") and not st.get("approved")
+                    and WIP_LABEL not in labels and issue_author(issue) not in trusted):
+                log(f"{repo}#{number}: opened by '{issue_author(issue) or 'unknown'}', not a trusted author "
+                    f"-> ignored until a trusted author comments /retry")
+                set_issue_state(state, repo, number, status="untrusted_author",
+                                last_retry_comment=0, updated_at=None)
                 continue
 
-            if status in ("dispatched", "pending_session"):
-                if status == "pending_session":  # session was down before; try again
-                    log(f"{repo}#{number}: retrying dispatch (session may be up now)")
-                    try_dispatch(entry, issue, cfg, state)
+            if status == "pending_session":  # session was down before; try again
+                log(f"{repo}#{number}: retrying dispatch (session may be up now)")
+                try_dispatch(entry, issue, cfg, state)
+                continue
+
+            if status in ("awaiting_access", "untrusted_author", "dispatched"):
+                # A comment changes updatedAt, so unchanged issues cost no extra request.
+                if st.get("updated_at") and st["updated_at"] == issue.get("updatedAt"):
+                    continue
+                newest = last_retry_id(repo, number, trusted, token)
+                if newest is None:  # could not read the comments: look again next time
+                    continue
+                # State written by older versions has no baseline for dispatched issues:
+                # record it instead of repeating work for an old /retry.
+                known = st.get("last_retry_comment", newest if status == "dispatched" else 0)
+                set_issue_state(state, repo, number, last_retry_comment=known, updated_at=issue.get("updatedAt"))
+                if newest > known:
+                    log(f"{repo}#{number}: new /retry detected ({status}) -> dispatching")
+                    set_issue_state(state, repo, number, approved=True)
+                    try_dispatch(entry, issue, cfg, state, resume=status == "dispatched")
                 continue
 
             if WIP_LABEL in labels:
@@ -383,8 +434,18 @@ def cmd_check(cfg: dict):
         src = f"token={entry['token_src']}" if entry.get("token_src") else "token=default"
         print(f"  {mark} {repo}: {detail} [{src}]")
     sess = cfg.get("tmux_session", "claude-issues")
+    for entry in cfg["repos"]:
+        names = ", ".join(sorted(trusted_authors(entry, cfg))) or "NOBODY (is gh logged in?)"
+        print(f"  trusted authors for {entry['repo']}: {names}")
     print(f"tmux session '{sess}': {'present' if tmux_session_exists(sess) else 'NOT running'}")
     print(f"SMTP configured: {'yes' if os.environ.get('SMTP_HOST') else 'no (alerts -> alerts.log)'}")
+
+
+def author_list(src: dict, where: str) -> list[str]:
+    authors = src.get("allowed_authors", [])
+    if not isinstance(authors, list) or not all(isinstance(a, str) for a in authors):
+        sys.exit(f"error: allowed_authors in {where} must be a list of GitHub logins")
+    return authors
 
 
 def normalize_repos(raw: list) -> list[dict]:
@@ -394,7 +455,7 @@ def normalize_repos(raw: list) -> list[dict]:
     out = []
     for item in raw:
         if isinstance(item, str):
-            out.append({"repo": item, "token": None, "token_src": None})
+            out.append({"repo": item, "token": None, "token_src": None, "allowed_authors": []})
             continue
         if not isinstance(item, dict) or not item.get("repo"):
             sys.exit(f"error: invalid repo entry (need a string or {{'repo': ...}}): {item!r}")
@@ -409,7 +470,8 @@ def normalize_repos(raw: list) -> list[dict]:
         elif item.get("token"):
             src = "inline"
             token = item["token"]
-        out.append({"repo": repo, "token": token, "token_src": src})
+        out.append({"repo": repo, "token": token, "token_src": src,
+                    "allowed_authors": author_list(item, f"repo {repo}")})
     return out
 
 
@@ -424,6 +486,7 @@ def load_cfg(path: Path) -> dict:
     if not cfg.get("repos"):
         sys.exit("error: config has no 'repos' list")
     cfg["repos"] = normalize_repos(cfg["repos"])
+    cfg["allowed_authors"] = author_list(cfg, "the config")
     return cfg
 
 

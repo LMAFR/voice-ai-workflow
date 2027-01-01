@@ -112,13 +112,30 @@ tmux new -d -s issue-poller 'cd ~/voice-issue/vps_backend; set -a; . ./.env 2>/d
 ```
 
 ### What happens per new issue
-1. Poller checks the token can **read + push** the repo (`--check` shows this).
-2. **Access OK** → ensures a clone under `workdir`, labels the issue `claude-wip`,
+1. Poller checks **who opened the issue** (see below). Issues from anyone you don't
+   trust are ignored.
+2. It checks the token can **read + push** the repo (`--check` shows this).
+3. **Access OK** → ensures a clone under `workdir`, labels the issue `claude-wip`,
    and types a prompt into the `claude-issues` tmux session asking Claude to make a
    worktree/branch and open a PR that closes the issue.
-3. **No access** → emails `ALERT_EMAIL` a link to the issue. Grant the token access,
+4. **No access** → emails `ALERT_EMAIL` a link to the issue. Grant the token access,
    then comment **`/retry`** on the issue; the poller re-checks and dispatches.
    (Commenting `/retry` also nudges any stalled task to continue.)
+
+### Who can give Claude work
+Anyone can open an issue in a public repo, and the Claude session runs without
+permission prompts, so the poller only dispatches issues opened by the account that
+owns the token. To trust more people, add their GitHub logins to `vps_config.json`,
+for every repo or inside one repo object:
+
+```json
+"allowed_authors": ["a-teammate"]
+```
+
+An issue from anybody else stays untouched until a trusted author comments
+**`/retry`** on it. **Read the whole issue before you do**: that comment hands its
+text to Claude, and its author can still edit it afterwards. `--check` lists the
+trusted authors of each repo.
 
 ---
 
@@ -221,10 +238,11 @@ Follow **all** of these whenever you add a repo you don't own:
 1. **Get the token from the repo OWNER, scoped to that repo only.** A GitHub
    *fine-grained* PAT can only reach repos owned by the token's own account — yours
    cannot touch their repo even if they add you as a collaborator. Ask the owner to
-   mint a fine-grained PAT scoped to **just their one repo**, with **Issues: Read &
-   write** and **Pull requests: Read & write** and nothing else. (A classic PAT with
+   mint a fine-grained PAT scoped to **just their one repo**, with **Contents**,
+   **Issues** and **Pull requests: Read & write** and nothing else (pushing the
+   branch needs Contents). (A classic PAT with
    collaborator access works too but is far broader — avoid it.)
-2. **Least privilege.** One repo, Issues + PRs only. Never `Contents`-wide org tokens
+2. **Least privilege.** One repo, those three permissions only. Never org-wide tokens
    or anything that can reach other repos.
 3. **Never commit a token.** `vps_config.json` and `.env` are gitignored; the public
    repo must never receive a token. Per-repo token files the poller writes for the
@@ -233,6 +251,13 @@ Follow **all** of these whenever you add a repo you don't own:
 5. **You are custodian of someone else's write credential.** Treat it accordingly:
    rotate/remove it when the collaboration ends, and prefer the owner revoking it
    on their side.
+
+---
+
+## Tests
+```bash
+python -m unittest discover tests     # no network, GitHub or Claude needed
+```
 
 ---
 

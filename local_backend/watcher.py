@@ -190,10 +190,18 @@ def main():
 
         class Handler(FileSystemEventHandler):
             def on_created(self, event):
-                if event.is_directory or not str(event.src_path).endswith(".json"):
+                self.pick_up(event, event.src_path)
+
+            def on_moved(self, event):
+                # voice_issue.py writes a hidden .partial file and renames it, and a
+                # rename is reported as "moved", not "created".
+                self.pick_up(event, event.dest_path)
+
+            def pick_up(self, event, path):
+                if event.is_directory or not str(path).endswith(".json"):
                     return
-                time.sleep(0.2)  # let the writer finish the rename
-                p = Path(event.src_path)
+                time.sleep(0.2)  # let a writer that does not rename finish
+                p = Path(path)
                 if p.exists() and not p.name.startswith("."):
                     process_file(p, cfg, dirs)
 
